@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BrewLog · Acaia Lunar</title>
+  <style>
+    :root { --bg:#141210; --card:#1f1c19; --line:#3a342f; --text:#f5f5f4; --muted:#a8a29e; --acc:#d97706; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:16px; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    .wrap { max-width:560px; margin:0 auto; display:grid; gap:12px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; }
+    .top { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+    .badge { font-size:12px; padding:4px 10px; border-radius:999px; background:#292521; border:1px solid var(--line); color:#fbbf24; }
+    .metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:12px; }
+    .metric { background:#141210; border:1px solid var(--line); border-radius:12px; padding:10px; text-align:center; }
+    .metric .label { font-size:12px; color:var(--muted); }
+    .metric .val { font-size:26px; font-weight:800; margin-top:4px; font-variant-numeric:tabular-nums; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+    .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:10px; }
+    button { padding:12px; border-radius:10px; border:0; font-size:14px; font-weight:700; cursor:pointer; background:var(--acc); color:#141210; }
+    button.sub { background:#292521; color:var(--text); border:1px solid var(--line); }
+    .inputs { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:10px; }
+    input { width:100%; padding:9px; border-radius:10px; border:1px solid var(--line); background:#141210; color:var(--text); font-size:14px; }
+    table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
+    th, td { border-bottom:1px solid var(--line); padding:8px 4px; text-align:left; font-variant-numeric:tabular-nums; }
+    .log { margin-top:10px; font-size:12px; color:#cbd5e1; background:#141210; border:1px solid var(--line); border-radius:10px; padding:10px; max-height:150px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="top">
+        <strong>BrewLog · Lunar</strong>
+        <span id="bleBadge" class="badge">BLE 대기</span>
+      </div>
+      <div class="metrics">
+        <div class="metric"><div class="label">시간</div><div id="clock" class="val">00:00</div></div>
+        <div class="metric"><div class="label">무게 (g)</div><div id="weightVal" class="val">0.0</div></div>
+        <div class="metric"><div class="label">유량 (g/s)</div><div id="flowVal" class="val">0.0</div></div>
+      </div>
+      <div class="grid3">
+        <button id="connectBtn" type="button">저울 연결</button>
+        <button id="disconnectBtn" type="button" class="sub">연결 해제</button>
+        <button id="tareBtn" type="button" class="sub">영점</button>
+      </div>
+      <div class="inputs">
+        <input id="beanInput" type="number" placeholder="원두 g (예:18)" />
+        <input id="waterInput" type="number" placeholder="물 g (예:333)" />
+        <input id="tempInput" type="number" placeholder="온도 ℃ (예:92)" />
+      </div>
+      <div class="grid2">
+        <button id="startBtn" type="button">시작</button>
+        <button id="nextBtn" type="button" class="sub">다음 구간</button>
+        <button id="stopBtn" type="button" class="sub">종료</button>
+        <button id="resetBtn" type="button" class="sub">초기화</button>
+      </div>
+      <div id="logBox" class="log">[READY] 단독 *.netlify.app 창에서 저울 연결을 누르세요.</div>
+    </div>
+
+    <div class="card">
+      <strong>구간 기록</strong>
+      <table>
+        <thead><tr><th>구간</th><th>시작</th><th>종료</th><th>무게</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="grid2">
+        <button id="copyCsvBtn" type="button" class="sub">CSV 복사</button>
+        <button id="saveCsvBtn" type="button" class="sub">CSV 저장</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const STAGES = ["1. 뜸", "2. 1차", "3. 2차", "4. 내리기"];
+    const ACAIA_SERVICE = "00001820-0000-1000-8000-00805f9b34fb";
+
+    const IDENTIFY_PKT = new Uint8Array([0xef, 0xdd, 0x0b, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x31, 0x32, 0x33, 0x34, 0x9a, 0x6d]);
+    const NOTIFY_REQ_PKT = new Uint8Array([
+      0xef, 0xdd, 0x0c, 0x09, 0x00, 0x01, 0x01, 0x02, 0x02, 0x05, 0x03, 0x04, 0x15, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00
+    ]);
+    const HEARTBEAT_PKT = new Uint8Array([0xef, 0xdd, 0x05, 0x00, 0x00, 0x00, 0x00]);
+
+    let sec = 0, idx = -1, running = false, timer = null, hbTimer = null;
+    let tareOffset = 0, rawWeight = 0, prevWeight = 0;
+    let bleDevice = null, writeChar = null;
+    let logs = ["[READY] 단독 *.netlify.app 창에서 저울 연결을 누르세요."];
+    let rows = STAGES.map((name) => ({ name, start: "-", end: "-", weight: "-" }));
+
+    function log(msg) {
+      logs.unshift(msg);
+      logs = logs.slice(0, 30);
+      $("logBox").textContent = logs.join("\n");
+    }
+
+    function fmt(n) {
+      const m = Math.floor(n / 60), s = n % 60;
+      return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
+
+    function hex(dv) {
+      return Array.from({ length: dv.byteLength }, (_, i) => dv.getUint8(i).toString(16).padStart(2, "0")).join(" ");
+    }
+
+    function currentWeight() {
+      return Math.max(0, rawWeight - tareOffset);
+    }
+
+    function render() {
+      $("clock").textContent = fmt(sec);
+      $("weightVal").textContent = currentWeight().toFixed(1);
+      $("rows").innerHTML = rows.map((r) =>
+        `<tr><td>${r.name}</td><td>${r.start}</td><td>${r.end}</td><td>${r.weight}</td></tr>`
+      ).join("");
+    }
+
+    function startBrew() {
+      if (running) return;
+      if (idx >= 0) {
+        sec = 0;
+        rows = STAGES.map((name) => ({ name, start: "-", end: "-", weight: "-" }));
+      }
+      running = true; idx = 0;
+      rows[0].start = fmt(sec);
+      rows[0].weight = currentWeight().toFixed(1) + "g";
+      clearInterval(timer);
+      timer = setInterval(() => {
+        sec++;
+        const curW = currentWeight();
+        $("flowVal").textContent = Math.max(0, curW - prevWeight).toFixed(1);
+        prevWeight = curW;
+        rows[idx].end = fmt(sec);
+        rows[idx].weight = curW.toFixed(1) + "g";
+        render();
+      }, 1000);
+      render();
+    }
+
+    function nextStage() {
+      if (!running || idx >= STAGES.length - 1) return;
+      rows[idx].end = fmt(sec);
+      idx++;
+      rows[idx].start = fmt(sec);
+      rows[idx].weight = currentWeight().toFixed(1) + "g";
+      render();
+    }
+
+    function stopBrew() {
+      running = false;
+      clearInterval(timer);
+      if (idx >= 0) {
+        rows[idx].end = fmt(sec);
+        rows[idx].weight = currentWeight().toFixed(1) + "g";
+      }
+      $("flowVal").textContent = "0.0";
+      render();
+    }
+
+    function resetBrew() {
+      running = false;
+      clearInterval(timer);
+      sec = 0; idx = -1; prevWeight = 0;
+      rows = STAGES.map((name) => ({ name, start: "-", end: "-", weight: "-" }));
+      $("flowVal").textContent = "0.0";
+      render();
+    }
+
+    function csvText() {
+      const meta = `원두,${$("beanInput").value || ""},물,${$("waterInput").value || ""},온도,${$("tempInput").value || ""}`;
+      const body = rows.map((r) => `${r.name},${r.start},${r.end},${r.weight}`).join("\n");
+      return `${meta}\n구간,시작,종료,무게\n${body}`;
+    }
+
+    async function sendPacket(pkt, label) {
+      if (!writeChar) return;
+      try {
+        if (writeChar.properties.writeWithoutResponse) {
+          await writeChar.writeValueWithoutResponse(pkt);
+        } else {
+          await writeChar.writeValue(pkt);
+        }
+        if (label) log(`[TX] ${label}`);
+      } catch (e) {
+        log(`[TX ERR] ${e.message}`);
+      }
+    }
+
+    $("tareBtn").onclick = () => {
+      tareOffset = rawWeight;
+      prevWeight = 0;
+      $("flowVal").textContent = "0.0";
+      render();
+      log("[TARE] 영점 기준 설정 완료");
+    };
+
+    $("startBtn").onclick = startBrew;
+    $("nextBtn").onclick = nextStage;
+    $("stopBtn").onclick = stopBrew;
+    $("resetBtn").onclick = resetBrew;
+
+    $("copyCsvBtn").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(csvText());
+        log("[CSV] 복사 완료");
+      } catch (e) {
+        log("[CSV ERR] " + e.message);
+      }
+    };
+
+    $("saveCsvBtn").onclick = () => {
+      const blob = new Blob(["\uFEFF" + csvText()], { type: "text/csv;charset=utf-8;" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "brewlog.csv";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      log("[CSV] 저장 요청됨");
+    };
+
+    $("disconnectBtn").onclick = () => {
+      clearInterval(hbTimer);
+      if (bleDevice?.gatt?.connected) bleDevice.gatt.disconnect();
+      writeChar = null;
+      $("bleBadge").textContent = "BLE 해제";
+      log("[BLE] 연결 해제");
+    };
+
+    $("connectBtn").onclick = async () => {
+      if (!navigator.bluetooth) return log("[ERR] navigator.bluetooth 없음");
+      try {
+        $("bleBadge").textContent = "스캔 중";
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: "ACAI" }, { namePrefix: "LUNAR" }, { namePrefix: "PEARL" }],
+          optionalServices: [ACAIA_SERVICE]
+        });
+        bleDevice.addEventListener("gattserverdisconnected", () => {
+          clearInterval(hbTimer);
+          $("bleBadge").textContent = "연결 끊김";
+          log("[BLE] 연결 끊김");
+        });
+
+        const server = await bleDevice.gatt.connect();
+        const svc = await server.getPrimaryService(ACAIA_SERVICE);
+        const chars = await svc.getCharacteristics();
+
+        let notifyCount = 0;
+        for (const ch of chars) {
+          if (ch.properties.write || ch.properties.writeWithoutResponse) writeChar = ch;
+          if (ch.properties.notify || ch.properties.indicate) {
+            await ch.startNotifications();
+            ch.addEventListener("characteristicvaluechanged", (ev) => {
+              const dv = ev.target.value;
+              log(`[RX] ${hex(dv)}`);
+            });
+            notifyCount++;
+          }
+        }
+
+        $("bleBadge").textContent = `연결됨 (${notifyCount})`;
+        log(`[OK] ${bleDevice.name} 연결 · 구독 ${notifyCount}개`);
+
+        if (writeChar) {
+          await sendPacket(IDENTIFY_PKT, "IDENTIFY");
+          await sendPacket(NOTIFY_REQ_PKT, "NOTIFY_REQ");
+          clearInterval(hbTimer);
+          hbTimer = setInterval(() => sendPacket(HEARTBEAT_PKT), 2500);
+        }
+      } catch (e) {
+        $("bleBadge").textContent = "BLE 실패";
+        log(`[ERR] ${e.name}: ${e.message}`);
+      }
+    };
+
+    render();
+  </script>
+</body>
+</html>
